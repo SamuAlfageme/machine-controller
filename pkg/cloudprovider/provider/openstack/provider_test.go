@@ -179,6 +179,33 @@ const expectedMultipleNetworksRequest = `{
   }
 }`
 
+const expectedServerWithManagedPortRequest = `{
+  "server": {
+	  "availability_zone": "eu-de-01",
+	  "config_drive": false,
+	  "flavorRef": "1",
+	  "imageRef": "1bea47ed-f6a9-463b-b423-14b9cca9ad27",
+	  "metadata": {
+		"kubernetes-cluster": "xyz",
+		"machine-uid": "",
+		"system-cluster": "zyx",
+		"system-project": "xxx"
+	  },
+	  "name": "test",
+	  "networks": [
+		{
+		  "port": "65c0ee9f-d634-4522-8954-51021b570b0d"
+		}
+	  ],
+	  "security_groups": [
+		{
+		  "name": "kubernetes-xyz"
+		}
+	  ],
+	  "user_data": "ZmFrZS11c2VyZGF0YQ=="
+  }
+}`
+
 type openstackProviderSpecConf struct {
 	IdentityEndpointURL         string
 	RootDiskSizeGB              *int32
@@ -195,6 +222,7 @@ type openstackProviderSpecConf struct {
 	Network                     string
 	Networks                    []string
 	Subnet                      string
+	ExtraDHCPOptions            bool
 }
 
 func (o openstackProviderSpecConf) rawProviderSpec(t *testing.T) []byte {
@@ -260,6 +288,9 @@ func (o openstackProviderSpecConf) rawProviderSpec(t *testing.T) []byte {
 			"tokenId": "",
 			{{- if .DisablePortSecurity }}
 			"disablePortSecurity": true,
+			{{- end }}
+			{{- if .ExtraDHCPOptions }}
+			"extraDHCPOptions": [{"name": "ntp-server", "value": "192.0.2.10"}],
 			{{- end }}
 			"trustDevicePath": false
 		},
@@ -360,6 +391,12 @@ func TestCreateServer(t *testing.T) {
 			specConf:      openstackProviderSpecConf{Network: "public", Networks: []string{"private"}},
 			userdata:      "fake-userdata",
 			wantServerReq: expectedMultipleNetworksRequest,
+		},
+		{
+			name:          "Extra DHCP options pre-create the primary port",
+			specConf:      openstackProviderSpecConf{ExtraDHCPOptions: true},
+			userdata:      "fake-userdata",
+			wantServerReq: expectedServerWithManagedPortRequest,
 		},
 	}
 	for _, tt := range tests {
@@ -876,6 +913,36 @@ func ExpectServerCreated(t *testing.T, expectedServer string) {
 			fmt.Fprintf(w, `{ "flavors": [] }`)
 		default:
 			t.Fatalf("Unexpected marker: [%s]", marker)
+		}
+	})
+	// Handle security group lookup (used to set security groups on pre-created ports).
+	th.Mux.HandleFunc("/v2.0/security-groups", func(w http.ResponseWriter, r *http.Request) {
+		th.TestMethod(t, r, "GET")
+		th.TestHeader(t, r, "X-Auth-Token", client.TokenID)
+		w.Header().Add("Content-Type", "application/json")
+		fmt.Fprint(w, `{"security_groups": [{"id": "85cc3048-abc3-43cc-89b3-377341426ac5", "name": "kubernetes-xyz", "security_group_rules": []}]}`)
+	})
+	// Handle managed port lookup and creation (extraDHCPOptions).
+	th.Mux.HandleFunc("/v2.0/ports", func(w http.ResponseWriter, r *http.Request) {
+		th.TestHeader(t, r, "X-Auth-Token", client.TokenID)
+		w.Header().Add("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			fmt.Fprint(w, `{"ports": []}`)
+		case http.MethodPost:
+			th.TestJSONRequest(t, r, `{
+				"port": {
+					"network_id": "d32019d3-bc6e-4319-9c1d-6722fc136a22",
+					"name": "test",
+					"description": "machine-controller managed port, machine-uid=",
+					"security_groups": ["85cc3048-abc3-43cc-89b3-377341426ac5"],
+					"extra_dhcp_opts": [{"opt_name": "ntp-server", "opt_value": "192.0.2.10"}]
+				}
+			}`)
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"port": {"id": "65c0ee9f-d634-4522-8954-51021b570b0d", "network_id": "d32019d3-bc6e-4319-9c1d-6722fc136a22", "name": "test", "status": "DOWN"}}`)
+		default:
+			t.Errorf("unexpected method %s on /v2.0/ports", r.Method)
 		}
 	})
 	// Handle listing networks.

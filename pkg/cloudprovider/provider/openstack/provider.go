@@ -33,6 +33,7 @@ import (
 	osservers "github.com/gophercloud/gophercloud/openstack/compute/v2/servers"
 	osfloatingips "github.com/gophercloud/gophercloud/openstack/networking/v2/extensions/layer3/floatingips"
 	osnetworks "github.com/gophercloud/gophercloud/openstack/networking/v2/networks"
+	osports "github.com/gophercloud/gophercloud/openstack/networking/v2/ports"
 	"github.com/gophercloud/gophercloud/pagination"
 	"go.uber.org/zap"
 
@@ -109,6 +110,7 @@ type Config struct {
 	RootDiskVolumeType    string
 	NodeVolumeAttachLimit *uint
 	ServerGroup           string
+	ExtraDHCPOptions      []openstacktypes.ExtraDHCPOption
 
 	InstanceReadyCheckPeriod  time.Duration
 	InstanceReadyCheckTimeout time.Duration
@@ -342,6 +344,8 @@ func (p *provider) getConfig(provSpec clusterv1alpha1.ProviderSpec) (*Config, *p
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	cfg.ExtraDHCPOptions = rawConfig.ExtraDHCPOptions
 
 	return &cfg, pconfig, rawConfig, err
 }
@@ -614,6 +618,15 @@ func (p *provider) Validate(_ context.Context, _ *zap.SugaredLogger, spec cluste
 		return fmt.Errorf("the tag with the given name =%s is reserved, choose a different one", machineUIDMetaKey)
 	}
 
+	if len(c.ExtraDHCPOptions) > 0 {
+		if err := validateExtraDHCPOptions(c.ExtraDHCPOptions); err != nil {
+			return err
+		}
+		if err := checkExtraDHCPOptExtension(netClient); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -699,6 +712,24 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 	allTags := cfg.Tags
 	allTags[machineUIDMetaKey] = string(machine.UID)
 
+	// With extra DHCP options, pre-create the primary network's port so the
+	// options are present before the instance sends its first DHCP request.
+	var managedPort *osports.Port
+	if len(cfg.ExtraDHCPOptions) > 0 {
+		var securityGroupIDs []string
+		if !cfg.DisablePortSecurity {
+			securityGroupIDs, err = resolveSecurityGroupIDs(client, cfg.Region, securityGroups)
+			if err != nil {
+				return nil, osErrorToTerminalError(log, err, "failed to resolve security groups for the managed port")
+			}
+		}
+		managedPort, err = ensureManagedPort(log, netClient, machine, primaryNetwork.ID, securityGroupIDs, cfg.DisablePortSecurity, cfg.ExtraDHCPOptions)
+		if err != nil {
+			return nil, osErrorToTerminalError(log, err, "failed to create port with extra DHCP options")
+		}
+		networks[0] = osservers.Network{Port: managedPort.ID}
+	}
+
 	serverOpts := osservers.CreateOpts{
 		Name:             machine.Spec.Name,
 		FlavorRef:        flavor.ID,
@@ -741,6 +772,7 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 		}
 
 		if err := bootfromvolume.Create(computeClient, createOpts).ExtractInto(&server); err != nil {
+			deleteManagedPortLogged(log, netClient, managedPort)
 			return nil, osErrorToTerminalError(log, err, "failed to create server with volume")
 		}
 	} else {
@@ -750,6 +782,7 @@ func (p *provider) Create(ctx context.Context, log *zap.SugaredLogger, machine *
 		serverOpts.ImageRef = image.ID
 
 		if err := osservers.Create(computeClient, createOpts).ExtractInto(&server); err != nil {
+			deleteManagedPortLogged(log, netClient, managedPort)
 			return nil, osErrorToTerminalError(log, err, "failed to create server")
 		}
 	}
@@ -839,6 +872,12 @@ func (p *provider) Cleanup(ctx context.Context, log *zap.SugaredLogger, machine 
 	instance, err := p.Get(ctx, log, machine, data)
 	if err != nil {
 		if errors.Is(err, cloudprovidererrors.ErrInstanceNotFound) {
+			// The instance is gone, so ports we pre-created are detached and
+			// can be removed. This also catches ports left behind when the
+			// server was never created.
+			if err := p.cleanupManagedPorts(log, machine); err != nil {
+				return false, fmt.Errorf("failed to clean up managed ports: %w", err)
+			}
 			if hasFloatingIPReleaseFinalizer {
 				if err := p.cleanupFloatingIP(log, machine, data.Update); err != nil {
 					return false, fmt.Errorf("failed to clean up floating ip: %w", err)
@@ -980,6 +1019,16 @@ func (p *provider) MigrateUID(_ context.Context, log *zap.SugaredLogger, machine
 			if response.Err != nil {
 				return fmt.Errorf("failed to update instance metadata with new UID: %w", err)
 			}
+		}
+	}
+
+	if len(c.ExtraDHCPOptions) > 0 {
+		netClient, err := goopenstack.NewNetworkV2(client, gophercloud.EndpointOpts{Region: c.Region})
+		if err != nil {
+			return fmt.Errorf("failed to get network client: %w", err)
+		}
+		if err := migrateManagedPortsUID(netClient, machine.Spec.Name, machine.UID, newUID); err != nil {
+			return fmt.Errorf("failed to update managed port with new UID: %w", err)
 		}
 	}
 

@@ -142,6 +142,15 @@ spec:
             # network ports (and clears its security groups). Required for routing-based
             # CNIs such as Cilium native routing that need IP/MAC "spoofing".
             disablePortSecurity: false
+            # Optional. Extra DHCP options for the primary network's port, e.g. to
+            # hand out NTP servers. When set, machine-controller creates that port
+            # itself (so the options are present for the first DHCP request) and
+            # deletes it with the machine. Needs the Neutron "extra_dhcp_opt"
+            # extension. Option names depend on the backend: "ntp-server" for
+            # dnsmasq (ML2/OVS), "ntp_server" for OVN.
+            # extraDHCPOptions:
+            #   - name: ntp-server
+            #     value: "192.0.2.10"
             # Only required if there is more than one AZ to choose from
             availabilityZone: ""
             # Only required if there is more than one network available
