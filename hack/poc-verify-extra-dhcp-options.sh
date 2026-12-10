@@ -77,8 +77,8 @@ count=$(jq length <<<"$machines")
 [[ "$count" -gt 0 ]] || { fail "no Machines found for $MD"; exit 1; }
 echo "  $count machine(s): $(jq -r '[.[].metadata.name] | join(", ")' <<<"$machines")"
 
-# Option values, for matching on the node.
-mapfile -t opt_values < <(jq -r '.[].value' <<<"$opts_json")
+# NTP server IPs, for matching on the node (comma-separated values are split).
+mapfile -t opt_values < <(jq -r '.[] | select(.name=="ntp-server" or .name=="ntp_server" or .name=="42") | .value | split(",")[] | gsub("^\\s+|\\s+$";"")' <<<"$opts_json")
 
 # ---------------------------------------------------------------- per machine: OpenStack side
 port_for_machine() { # $1 machine name, $2 uid -> port JSON or empty
@@ -169,15 +169,21 @@ run_on_node() { # $1 node, $2 script; prints output, cleans up the debug pod
 }
 
 NODE_SCRIPT='
+echo "@@lease"
+networkctl status --no-pager 2>/dev/null | grep -iE "NTP"
+nmcli -f DHCP4 device show 2>/dev/null | grep -iE "ntp"
 if command -v chronyc >/dev/null 2>&1; then
   echo "@@client chrony"
-  echo "@@conf"; grep -E "^(sourcedir|pool|server)" /etc/chrony.conf 2>/dev/null
+  echo "@@conf"
+  for f in /etc/chrony.conf /etc/chrony/chrony.conf /etc/chrony/conf.d/*.conf /etc/chrony.d/*.conf; do
+    [ -f "$f" ] && grep -HE "^(sourcedir|confdir|pool|server)" "$f"
+  done
   echo "@@dhcp"; cat /run/chrony-dhcp/*.sources 2>/dev/null
   echo "@@sources"; chronyc -n sources 2>&1
   echo "@@tracking"; chronyc tracking 2>&1
 else
   echo "@@client timesyncd"
-  echo "@@sources"; timedatectl timesync-status 2>&1; networkctl status 2>/dev/null | grep -i ntp
+  echo "@@sources"; timedatectl timesync-status 2>&1
   echo "@@tracking"; timedatectl show -p NTPSynchronized 2>&1
 fi'
 
@@ -198,20 +204,30 @@ check_node() { # $1 node name
   sources=$(section_of "$out" sources); tracking=$(section_of "$out" tracking)
 
   if [[ "$client" == "chrony" ]]; then
-    if section_of "$out" conf | grep -q '^sourcedir /run/chrony-dhcp'; then
-      pass "chrony.conf has 'sourcedir /run/chrony-dhcp'"
+    local conf; conf=$(section_of "$out" conf)
+    if grep -q 'sourcedir /run/chrony-dhcp' <<<"$conf"; then
+      pass "chrony config has 'sourcedir /run/chrony-dhcp' ($(grep 'sourcedir /run/chrony-dhcp' <<<"$conf" | cut -d: -f1 | head -1))"
+    elif [[ -z "$conf" ]]; then
+      warn "no chrony config file found in the usual places"
     else
-      fail "chrony.conf has no 'sourcedir /run/chrony-dhcp' -> DHCP NTP servers are ignored"
+      fail "chrony config has no 'sourcedir /run/chrony-dhcp' -> DHCP NTP servers are ignored"
+      sed 's/^/        /' <<<"$conf"
     fi
   fi
 
-  local v found=true
+  local v found=true lease
+  lease=$(section_of "$out" lease)
+  for v in "${opt_values[@]}"; do
+    if grep -qF -- "$v" <<<"$lease"; then pass "DHCP lease carries NTP server $v"
+    elif [[ -n "$lease" ]]; then fail "DHCP lease has NTP info but not $v: $(tr '\n' ' ' <<<"$lease")"
+    else warn "DHCP lease shows no NTP server (networkctl/nmcli) -> option 42 not delivered or not requested"; fi
+  done
   for v in "${opt_values[@]}"; do
     if grep -qF -- "$v" <<<"$sources$(section_of "$out" dhcp)"; then
-      pass "DHCP NTP server $v known to $client"
+      pass "NTP server $v in use by $client"
     else
       found=false
-      warn "DHCP NTP server $v not seen by $client (option may not be NTP, or value is a hostname)"
+      warn "NTP server $v not in use by $client"
     fi
   done
   $found || echo "$sources" | sed 's/^/        /'
