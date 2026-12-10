@@ -7,7 +7,10 @@
 #
 # Needs: kubectl (KUBECONFIG = the user cluster), openstack CLI authenticated
 # against the cluster's OpenStack project (OS_CLOUD or OS_* env), jq.
-# Optional: PROM_URL (e.g. http://localhost:9090) to query node_timex_sync_status,
+# Optional: DEBUG_NS (default kube-system) = namespace for the node-debug pods; it
+#           must allow privileged pods (Pod Security "privileged"). With
+#           CREATE_DEBUG_NS=1 the script creates it with that label if missing.
+#           PROM_URL (e.g. http://localhost:9090) to query node_timex_sync_status,
 #           PROM_NODE_LABEL (default "node") = the label holding the node name.
 #
 # Read-only by default. --test-cleanup scales the MD down by one and back up;
@@ -22,6 +25,7 @@ TEST_CLEANUP=false
 TEST_FAILURE=false
 MARKER="machine-controller managed port, machine-uid="
 DEBUG_IMAGE="${DEBUG_IMAGE:-docker.io/library/busybox:1.36}"
+DEBUG_NS="${DEBUG_NS:-kube-system}"
 WAIT_SECS="${WAIT_SECS:-600}"
 
 while [[ $# -gt 0 ]]; do
@@ -135,12 +139,32 @@ check_machine_openstack() { # $1 machine JSON
 }
 
 # ---------------------------------------------------------------- per node: guest side
+ensure_debug_ns() {
+  if ! kubectl get ns "$DEBUG_NS" >/dev/null 2>&1; then
+    if [[ "${CREATE_DEBUG_NS:-0}" == "1" ]]; then
+      kubectl create ns "$DEBUG_NS" >/dev/null && echo "  created namespace $DEBUG_NS"
+    else
+      echo "  namespace $DEBUG_NS does not exist (set CREATE_DEBUG_NS=1 to create it)"; return
+    fi
+  fi
+  local level
+  level=$(kubectl get ns "$DEBUG_NS" -o jsonpath='{.metadata.labels.pod-security\.kubernetes\.io/enforce}')
+  if [[ -n "$level" && "$level" != "privileged" ]]; then
+    if [[ "${CREATE_DEBUG_NS:-0}" == "1" ]]; then
+      kubectl label ns "$DEBUG_NS" pod-security.kubernetes.io/enforce=privileged --overwrite >/dev/null \
+        && echo "  labelled namespace $DEBUG_NS pod-security enforce=privileged (was $level)"
+    else
+      echo "  note: namespace $DEBUG_NS enforces Pod Security '$level'; node debug pods need 'privileged'"
+    fi
+  fi
+}
+
 run_on_node() { # $1 node, $2 script; prints output, cleans up the debug pod
   local out
-  out=$(kubectl debug "node/$1" -n default -i -q --profile=sysadmin --image="$DEBUG_IMAGE" \
+  out=$(kubectl debug "node/$1" -n "$DEBUG_NS" -i -q --profile=sysadmin --image="$DEBUG_IMAGE" \
           -- chroot /host /bin/sh -c "$2" 2>&1)
-  kubectl -n default get pods -o name 2>/dev/null | grep "^pod/node-debugger-$1-" \
-    | xargs -r kubectl -n default delete --wait=false >/dev/null 2>&1
+  kubectl -n "$DEBUG_NS" get pods -o name 2>/dev/null | grep "^pod/node-debugger-$1-" \
+    | xargs -r kubectl -n "$DEBUG_NS" delete --wait=false >/dev/null 2>&1
   echo "$out"
 }
 
@@ -164,7 +188,11 @@ check_node() { # $1 node name
   section "Node $node"
   out=$(run_on_node "$node" "$NODE_SCRIPT")
   client=$(grep -m1 '^@@client' <<<"$out" | awk '{print $2}')
-  if [[ -z "$client" ]]; then fail "could not run checks on node (kubectl debug output: $(head -3 <<<"$out"))"; return; fi
+  if [[ -z "$client" ]]; then
+    fail "could not run checks on node (kubectl debug output: $(head -3 <<<"$out"))"
+    grep -q 'violates PodSecurity' <<<"$out" && echo "        hint: DEBUG_NS=$DEBUG_NS rejects privileged pods; use DEBUG_NS=<privileged ns> or CREATE_DEBUG_NS=1 DEBUG_NS=poc-node-debug"
+    return
+  fi
 
   local sources tracking
   sources=$(section_of "$out" sources); tracking=$(section_of "$out" tracking)
@@ -212,6 +240,7 @@ check_node() { # $1 node name
 }
 
 # ---------------------------------------------------------------- run per machine/node
+ensure_debug_ns
 first=true
 while read -r m; do
   check_machine_openstack "$m"
